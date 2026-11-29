@@ -47,10 +47,19 @@ npm start           # serve the production build
 ## Deploy to Vercel
 
 1. Import the repo into Vercel.
-2. In the project's **Storage** tab, create a **Blob** store and connect it to the project. A private store is the right choice; the app serves pictures through its own route. Vercel adds the credentials as environment variables.
+2. Pick a place for the pictures. Vercel's serverless disk is read-only, so one of these is required:
+   - **Cloudflare R2** (recommended for the free tier): 10 GB of storage, 1 million writes and lists and 10 million reads per month, no egress fees. See below.
+   - **Vercel Blob**: simplest, but the Hobby plan includes only 2,000 writes and lists per month, and a store over its limit stops working until the next cycle.
 3. Set the variables below, then deploy.
 
-Vercel serverless functions have a read-only disk, so without Blob an upload will fail there. That's why the local-disk fallback only applies off Vercel.
+### Cloudflare R2 setup
+
+1. In the Cloudflare dashboard open **R2 Object Storage** and create a bucket (keep it private). Cloudflare may ask for a payment method before it enables R2; usage inside the free tier costs nothing.
+2. Under **Manage R2 API Tokens**, create a token with **Object Read & Write** access to that bucket. Copy the Access Key ID and Secret Access Key (the secret is shown once).
+3. Copy your Account ID from the R2 overview page.
+4. Set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` and `R2_BUCKET` on Vercel and redeploy.
+
+If R2 and Blob are both configured, new pictures go to R2 and older ones are still read from Blob. Remove the Blob variables once you no longer need the old pictures.
 
 ## Environment variables
 
@@ -59,7 +68,9 @@ Copy `.env.example` to `.env.local` for local work. On Vercel, set them in the p
 | Name | Required | What it does |
 | --- | --- | --- |
 | `NEXT_PUBLIC_SITE_URL` | Production | Your public origin, e.g. `https://tomatothrow.com`. Used for canonical URLs, preview images and the sitemap. |
-| `BLOB_STORE_ID` or `BLOB_READ_WRITE_TOKEN` | Production | Added when you connect a Vercel Blob store. Either one switches storage from disk to Blob. |
+| `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET` | Production (R2) | Cloudflare R2 storage. All four switch storage from disk to R2. |
+| `R2_ENDPOINT` | No | Overrides the R2 address; for another S3-compatible host. |
+| `BLOB_STORE_ID` or `BLOB_READ_WRITE_TOKEN` | Production (Blob) | Added when you connect a Vercel Blob store. Either one switches storage from disk to Blob, or to read-only legacy access when R2 is also set. |
 | `BLOB_ACCESS` | No | Set to `public` only if your store is public. Default is `private`. |
 | `ADMIN_TOKEN` | Recommended | 16+ random characters. Unlocks the admin routes. Unset means those routes return 404. |
 | `REPORT_THRESHOLD` | No | Different reporters needed to auto-delete a picture. Default 3. |

@@ -21,9 +21,13 @@ const GENERIC_ERROR = "Upload failed. Please try again.";
 
 /** Shrink big photos in the browser so they fit the upload limit (GIFs are sent as-is). */
 async function shrink(file: File): Promise<File> {
-  if (file.type === "image/gif" || file.size <= UPLOAD_LIMIT * 0.85) return file;
+  if (file.type === "image/gif") return file;
+  // Photos over ~1 MB are re-encoded smaller: faster uploads, and far less storage and bandwidth.
+  // PNGs are left alone unless they're too big, because JPEG would drop their transparency.
+  const needs = file.type === "image/png" ? file.size > UPLOAD_LIMIT * 0.85 : file.size > 1024 * 1024;
+  if (!needs) return file;
   const bmp = await createImageBitmap(file);
-  const scale = Math.min(1, 2560 / Math.max(bmp.width, bmp.height));
+  const scale = Math.min(1, 2048 / Math.max(bmp.width, bmp.height));
   const canvas = document.createElement("canvas");
   canvas.width = Math.round(bmp.width * scale);
   canvas.height = Math.round(bmp.height * scale);
@@ -33,9 +37,11 @@ async function shrink(file: File): Promise<File> {
   g.fillRect(0, 0, canvas.width, canvas.height);
   g.drawImage(bmp, 0, 0, canvas.width, canvas.height);
   bmp.close();
-  for (let q = 0.88; q >= 0.4; q -= 0.12) {
+  for (let q = 0.84; q >= 0.4; q -= 0.12) {
     const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, "image/jpeg", q));
     if (blob && blob.size <= UPLOAD_LIMIT) {
+      // keep the original when re-encoding didn't help and it already fits
+      if (blob.size >= file.size && file.size <= UPLOAD_LIMIT) return file;
       return new File([blob], "photo.jpg", { type: "image/jpeg" });
     }
   }

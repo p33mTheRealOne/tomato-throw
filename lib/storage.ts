@@ -3,24 +3,33 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { cache } from "react";
 import { del, get, list, put } from "@vercel/blob";
+import { DeleteObjectCommand, GetObjectCommand, ListObjectsV2Command, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
 
 /**
- * Storage with two backends, picked automatically:
- *  - Vercel Blob   when Blob credentials exist (production on Vercel)
- *  - local disk    otherwise (npm run dev) -> .uploads/
+ * Storage with three backends, picked automatically:
+ *  - Cloudflare R2  when R2_* variables are set (free tier: 10 GB, 1M writes/lists, 10M reads per month)
+ *  - Vercel Blob    when Blob credentials exist (Hobby allows only 2,000 writes/lists per month)
+ *  - local disk     otherwise (npm run dev) -> .uploads/
+ * If both R2 and Blob are configured, new pictures go to R2 and old ones are still read from Blob.
  *
- * Each picture is ONE file named  <id>~<base64url(name)>.<ext>  (blob: img/<...>),
+ * Each picture is ONE file named  <id>~<base64url(name)>.<ext>  (key: img/<...>),
  * so a single list call gives us both "does it exist" and "what is it called".
  */
 export const HAS_BLOB = Boolean(process.env.BLOB_READ_WRITE_TOKEN || process.env.BLOB_STORE_ID);
-const USE_BLOB = HAS_BLOB;
+const R2_ENDPOINT =
+  process.env.R2_ENDPOINT || (process.env.R2_ACCOUNT_ID ? `https://${process.env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com` : "");
+export const HAS_R2 = Boolean(
+  R2_ENDPOINT && process.env.R2_ACCESS_KEY_ID && process.env.R2_SECRET_ACCESS_KEY && process.env.R2_BUCKET,
+);
+/** True when pictures go to a remote store (needed on Vercel, whose disk is read-only). */
+export const HAS_REMOTE_STORAGE = HAS_R2 || HAS_BLOB;
 const ACCESS: "private" | "public" = process.env.BLOB_ACCESS === "public" ? "public" : "private";
 const DIR = process.env.UPLOAD_DIR ?? path.join(/*turbopackIgnore: true*/ process.cwd(), ".uploads");
 
 export const ID_RE = /^[A-Za-z0-9_-]{12}$/;
 export const NAME_MAX = 40;
 // Vercel serverless request bodies are capped at 4.5 MB; the client downsizes big photos first.
-export const MAX_BYTES = USE_BLOB ? 4.4 * 1024 * 1024 : 15 * 1024 * 1024;
+export const MAX_BYTES = HAS_REMOTE_STORAGE ? 4.4 * 1024 * 1024 : 15 * 1024 * 1024;
 
 const MIME: Record<string, string> = {
   png: "image/png",
@@ -55,7 +64,7 @@ export function cleanName(raw: unknown): string {
   return Array.from(s).slice(0, NAME_MAX).join("").trim();
 }
 
-export type ImageInfo = { id: string; ext: string; name: string; mime: string; file: string };
+export type ImageInfo = { id: string; ext: string; name: string; mime: string; file: string; legacy?: boolean };
 
 function parseFile(file: string, expectId?: string): ImageInfo | null {
   const m = FILE_RE.exec(file);
@@ -72,61 +81,187 @@ function parseFile(file: string, expectId?: string): ImageInfo | null {
   return { id: m[1], ext: m[3], name, mime: MIME[m[3]], file };
 }
 
+/* ---------- backends ---------- */
+
+type Obj = { body: ReadableStream<Uint8Array> | Uint8Array };
+interface Backend {
+  put(key: string, data: Buffer | string, mime: string): Promise<void>;
+  list(prefix: string): Promise<string[]>;
+  get(key: string): Promise<Obj | null>;
+  del(keys: string[]): Promise<void>;
+}
+
+const blobBackend: Backend = {
+  async put(key, data, mime) {
+    await put(key, data, { access: ACCESS, contentType: mime, addRandomSuffix: false, allowOverwrite: true });
+  },
+  async list(prefix) {
+    const out: string[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await list({ prefix, limit: 1000, cursor });
+      out.push(...page.blobs.map((b) => b.pathname));
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor && out.length < 5000);
+    return out;
+  },
+  async get(key) {
+    const res = await get(key, { access: ACCESS });
+    if (!res || res.statusCode !== 200) return null;
+    return { body: res.stream };
+  },
+  async del(keys) {
+    if (keys.length) await del(keys);
+  },
+};
+
+let s3: S3Client | null = null;
+function r2Client() {
+  s3 ??= new S3Client({
+    region: "auto",
+    endpoint: R2_ENDPOINT,
+    forcePathStyle: Boolean(process.env.R2_ENDPOINT), // custom endpoints (tests, other S3 hosts) usually need it
+    credentials: { accessKeyId: process.env.R2_ACCESS_KEY_ID!, secretAccessKey: process.env.R2_SECRET_ACCESS_KEY! },
+    // newer SDK defaults add checksums that R2 doesn't need
+    requestChecksumCalculation: "WHEN_REQUIRED",
+    responseChecksumValidation: "WHEN_REQUIRED",
+  });
+  return s3;
+}
+const BUCKET = () => process.env.R2_BUCKET!;
+
+const r2Backend: Backend = {
+  async put(key, data, mime) {
+    await r2Client().send(new PutObjectCommand({ Bucket: BUCKET(), Key: key, Body: data, ContentType: mime }));
+  },
+  async list(prefix) {
+    const out: string[] = [];
+    let token: string | undefined;
+    do {
+      const page = await r2Client().send(new ListObjectsV2Command({ Bucket: BUCKET(), Prefix: prefix, ContinuationToken: token }));
+      for (const o of page.Contents ?? []) if (o.Key) out.push(o.Key);
+      token = page.IsTruncated ? page.NextContinuationToken : undefined;
+    } while (token && out.length < 5000);
+    return out;
+  },
+  async get(key) {
+    try {
+      const res = await r2Client().send(new GetObjectCommand({ Bucket: BUCKET(), Key: key }));
+      if (!res.Body) return null;
+      return { body: res.Body.transformToWebStream() as ReadableStream<Uint8Array> };
+    } catch (e) {
+      const err = e as { name?: string; $metadata?: { httpStatusCode?: number } };
+      if (err.name === "NoSuchKey" || err.$metadata?.httpStatusCode === 404) return null;
+      throw e;
+    }
+  },
+  async del(keys) {
+    await Promise.all(keys.map((Key) => r2Client().send(new DeleteObjectCommand({ Bucket: BUCKET(), Key }))));
+  },
+};
+
+// Local disk: img/<file> lives in DIR, reports/<file> in DIR/reports
+const diskPath = (key: string) =>
+  key.startsWith("reports/") ? path.join(/*turbopackIgnore: true*/ DIR, "reports", key.slice(8)) : path.join(/*turbopackIgnore: true*/ DIR, key.replace(/^img\//, ""));
+
+const diskBackend: Backend = {
+  async put(key, data) {
+    const file = diskPath(key);
+    await fs.mkdir(path.dirname(file), { recursive: true });
+    await fs.writeFile(file, data);
+  },
+  async list(prefix) {
+    const isReport = prefix.startsWith("reports/");
+    const dir = isReport ? path.join(/*turbopackIgnore: true*/ DIR, "reports") : DIR;
+    const want = prefix.replace(/^(reports|img)\//, "");
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      return entries.filter((e) => e.isFile() && e.name.startsWith(want)).map((e) => `${isReport ? "reports" : "img"}/${e.name}`);
+    } catch {
+      return [];
+    }
+  },
+  async get(key) {
+    try {
+      return { body: new Uint8Array(await fs.readFile(diskPath(key))) };
+    } catch {
+      return null;
+    }
+  },
+  async del(keys) {
+    await Promise.all(keys.map((k) => fs.rm(diskPath(k), { force: true })));
+  },
+};
+
+const primary: Backend = HAS_R2 ? r2Backend : HAS_BLOB ? blobBackend : diskBackend;
+/** Pictures uploaded before the move to R2 stay readable from Blob. */
+const legacy: Backend | null = HAS_R2 && HAS_BLOB ? blobBackend : null;
+
+/* ---------- pictures ---------- */
+
 export async function saveImage(buf: Buffer, ext: string, rawName = ""): Promise<string> {
   const id = crypto.randomBytes(9).toString("base64url"); // 12 chars
   const enc = Buffer.from(cleanName(rawName), "utf8").toString("base64url");
   const file = `${id}${enc ? `~${enc}` : ""}.${ext}`;
-  if (USE_BLOB) {
-    await put(`img/${file}`, buf, { access: ACCESS, contentType: MIME[ext], addRandomSuffix: false });
-  } else {
-    await fs.mkdir(DIR, { recursive: true });
-    await fs.writeFile(path.join(/*turbopackIgnore: true*/ DIR, file), buf);
-  }
+  await primary.put(`img/${file}`, buf, MIME[ext]);
   return id;
+}
+
+// Warm instances remember lookups for a few minutes, so a page view doesn't repeat the same list call.
+const INFO_TTL_MS = 5 * 60_000;
+const infoCache = new Map<string, { at: number; info: ImageInfo }>();
+
+async function lookup(id: string): Promise<ImageInfo | null> {
+  const hit = infoCache.get(id);
+  if (hit && Date.now() - hit.at < INFO_TTL_MS) return hit.info;
+
+  let found: ImageInfo | null = null;
+  for (const key of await primary.list(`img/${id}`)) {
+    const info = parseFile(key, id);
+    if (info) {
+      found = info;
+      break;
+    }
+  }
+  if (!found && legacy) {
+    try {
+      for (const key of await legacy.list(`img/${id}`)) {
+        const info = parseFile(key, id);
+        if (info) {
+          found = { ...info, legacy: true };
+          break;
+        }
+      }
+    } catch {
+      /* legacy store unavailable (for example over its free limit): treat as not found */
+    }
+  }
+
+  if (found) {
+    if (infoCache.size > 500) infoCache.clear();
+    infoCache.set(id, { at: Date.now(), info: found });
+  }
+  return found;
 }
 
 /** Look a picture up by id. Cached per request so metadata, page and OG share one lookup. */
 export const getImageInfo = cache(async (id: string): Promise<ImageInfo | null> => {
   if (!ID_RE.test(id)) return null;
-
-  if (USE_BLOB) {
-    const { blobs } = await list({ prefix: `img/${id}`, limit: 5 });
-    for (const b of blobs) {
-      const info = parseFile(b.pathname, id);
-      if (info) return info;
-    }
-    return null;
-  }
-
-  try {
-    for (const f of await fs.readdir(/*turbopackIgnore: true*/ DIR)) {
-      if (!f.startsWith(id)) continue;
-      const info = parseFile(f, id);
-      if (info) return info;
-    }
-  } catch {
-    /* no uploads yet */
-  }
-  return null;
+  return lookup(id);
 });
 
-/** Open the image bytes (from Blob or local disk) so routes can stream / read them. */
+/** Open the image bytes so routes can stream / read them. */
 export async function openImage(id: string): Promise<{ body: ReadableStream<Uint8Array> | Uint8Array; mime: string } | null> {
   const info = await getImageInfo(id);
   if (!info) return null;
-
-  if (USE_BLOB) {
-    const res = await get(`img/${info.file.replace(/^img\//, "")}`, { access: ACCESS });
-    if (!res || res.statusCode !== 200) return null;
-    // type comes from our own extension, never from stored metadata
-    return { body: res.stream, mime: info.mime };
-  }
-
+  const be = info.legacy && legacy ? legacy : primary;
   try {
-    const data = await fs.readFile(path.join(/*turbopackIgnore: true*/ DIR, info.file));
-    return { body: new Uint8Array(data), mime: info.mime };
-  } catch {
-    return null;
+    const obj = await be.get(`img/${info.file.replace(/^img\//, "")}`);
+    // type comes from our own extension, never from stored metadata
+    return obj ? { body: obj.body, mime: info.mime } : null;
+  } catch (e) {
+    if (info.legacy) return null;
+    throw e;
   }
 }
 
@@ -147,63 +282,28 @@ export const REPORT_THRESHOLD = Math.max(1, Number(process.env.REPORT_THRESHOLD)
 
 const REPORT_RE = /^(?:reports\/)?([A-Za-z0-9_-]{12})~([a-f0-9]{16})~(sexual|violence|hate|private|other)\.txt$/;
 
-async function listReportFiles(prefix: string): Promise<string[]> {
-  if (USE_BLOB) {
-    const out: string[] = [];
-    let cursor: string | undefined;
-    do {
-      const page = await list({ prefix, limit: 1000, cursor });
-      out.push(...page.blobs.map((b) => b.pathname));
-      cursor = page.hasMore ? page.cursor : undefined;
-    } while (cursor && out.length < 5000);
-    return out;
-  }
-  try {
-    const dir = path.join(/*turbopackIgnore: true*/ DIR, "reports");
-    const want = prefix.replace(/^reports\//, "");
-    return (await fs.readdir(dir)).filter((f) => f.startsWith(want)).map((f) => `reports/${f}`);
-  } catch {
-    return [];
-  }
-}
+const listReportFiles = (prefix: string) => primary.list(prefix);
 
 /** Record one report (one per reporter per picture). Returns how many different reporters there are now. */
 export async function addReport(id: string, reporter: string, reason: ReportReason): Promise<number> {
   if (!ID_RE.test(id) || !/^[a-f0-9]{16}$/.test(reporter)) return 0;
   const existing = await listReportFiles(`reports/${id}~`);
   const mine = existing.find((f) => f.includes(`~${reporter}~`));
-  if (!mine) {
-    const file = `${id}~${reporter}~${reason}.txt`;
-    if (USE_BLOB) {
-      await put(`reports/${file}`, "1", { access: ACCESS, contentType: "text/plain", addRandomSuffix: false, allowOverwrite: true });
-    } else {
-      const dir = path.join(/*turbopackIgnore: true*/ DIR, "reports");
-      await fs.mkdir(dir, { recursive: true });
-      await fs.writeFile(path.join(/*turbopackIgnore: true*/ dir, file), "1");
-    }
-  }
+  if (!mine) await primary.put(`reports/${id}~${reporter}~${reason}.txt`, "1", "text/plain");
   return existing.length + (mine ? 0 : 1);
 }
 
 async function deleteReports(id: string) {
-  const files = await listReportFiles(`reports/${id}~`);
-  if (USE_BLOB) {
-    if (files.length) await del(files);
-  } else {
-    await Promise.all(files.map((f) => fs.rm(path.join(/*turbopackIgnore: true*/ DIR, f), { force: true })));
-  }
+  await primary.del(await listReportFiles(`reports/${id}~`));
 }
 
 /** Remove a picture (and its reports). Returns false when it did not exist. */
 export async function deleteImage(id: string): Promise<boolean> {
   const info = await getImageInfo(id);
   if (!info) return false;
-  const file = info.file.replace(/^img\//, "");
-  if (USE_BLOB) {
-    await del(`img/${file}`);
-  } else {
-    await fs.rm(path.join(/*turbopackIgnore: true*/ DIR, file), { force: true });
-  }
+  const be = info.legacy && legacy ? legacy : primary;
+  await be.del([`img/${info.file.replace(/^img\//, "")}`]);
+  infoCache.delete(id);
   await deleteReports(id).catch(() => {});
   return true;
 }

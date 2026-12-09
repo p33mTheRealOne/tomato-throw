@@ -1,4 +1,4 @@
-import { memo, useMemo } from "react";
+import { memo, useEffect, useMemo, useState } from "react";
 import { makeSplatShape } from "@/lib/splat-shape";
 
 type Props = { seed: number; size: number; x: number; y: number; rot: number };
@@ -6,6 +6,12 @@ type Props = { seed: number; size: number; x: number; y: number; rot: number };
 /** A splattered tomato: spiky blob + droplets + seeds + dripping streaks + burst particles. */
 function Splat({ seed, size, x, y, rot }: Props) {
   const shape = useMemo(() => makeSplatShape(seed, size), [seed, size]);
+  // burst particles are invisible after 0.5s; unmount them so 150 splats don't keep 1500 dead nodes
+  const [bursting, setBursting] = useState(true);
+  useEffect(() => {
+    const t = setTimeout(() => setBursting(false), 600);
+    return () => clearTimeout(t);
+  }, []);
 
   return (
     <div className="splat" style={{ left: x - size / 2, top: y - size / 2, width: size, height: size }}>
@@ -25,6 +31,7 @@ function Splat({ seed, size, x, y, rot }: Props) {
               />
             ))}
           </g>
+          <path d={shape.outer} fill="#000" opacity="0.3" transform="translate(0 3)" />
           <path d={shape.outer} fill="#a50f0a" />
           <path d={shape.inner} fill="#e0352a" />
           <path d={shape.inner} fill="#f26a54" transform="translate(-6 -7) scale(0.55)" opacity="0.75" />
@@ -36,7 +43,7 @@ function Splat({ seed, size, x, y, rot }: Props) {
           ))}
         </svg>
       </div>
-      {shape.burst.map((b, i) => (
+      {bursting && shape.burst.map((b, i) => (
         <span
           key={i}
           className="burst"

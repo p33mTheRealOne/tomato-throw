@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import Tomato from "./Tomato";
 import Splat from "./Splat";
 import ReportButton from "./ReportButton";
@@ -34,7 +34,7 @@ function rand(a: number, b: number) {
   return a + Math.random() * (b - a);
 }
 
-function FlyingTomato({ f, onLand }: { f: Flight; onLand: (f: Flight) => void }) {
+const FlyingTomato = memo(function FlyingTomato({ f, onLand }: { f: Flight; onLand: (f: Flight) => void }) {
   const ref = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -73,10 +73,10 @@ function FlyingTomato({ f, onLand }: { f: Flight; onLand: (f: Flight) => void })
         transform: `translate(${f.x0 - f.size0 / 2}px, ${f.y0 - f.size0 / 2}px) scale(1)`,
       }}
     >
-      <Tomato style={{ width: "100%", height: "100%", filter: "drop-shadow(0 12px 10px rgba(0,0,0,.35))" }} />
+      <Tomato style={{ width: "100%", height: "100%" }} />
     </div>
   );
-}
+});
 
 export default function TomatoStage({ src, name, id }: { src: string; name?: string; id?: string }) {
   const [flights, setFlights] = useState<Flight[]>([]);
@@ -165,7 +165,8 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
 
     // impact shake on the picture
     const el = shakeRef.current;
-    if (el) {
+    // one shake at a time: overlapping ones replace each other anyway
+    if (el && !el.getAnimations().length) {
       const a = rand(5, 9) * (Math.random() < 0.5 ? -1 : 1);
       const b = rand(3, 6) * (Math.random() < 0.5 ? -1 : 1);
       el.animate(

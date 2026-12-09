@@ -13,10 +13,25 @@ export function unlockAudio() {
   }
 }
 
+// white noise is generated once per duration and reused, not refilled on every throw
+const noiseBufs = new Map<number, AudioBuffer>();
+// at most one whoosh / splat per 40ms: more than that is inaudible mush and costs audio nodes
+const lastPlay = { whoosh: 0, splat: 0 };
+function tooSoon(k: keyof typeof lastPlay) {
+  const n = performance.now();
+  if (n - lastPlay[k] < 40) return true;
+  lastPlay[k] = n;
+  return false;
+}
+
 function noise(c: AudioContext, dur: number) {
-  const buf = c.createBuffer(1, Math.max(1, Math.floor(c.sampleRate * dur)), c.sampleRate);
-  const d = buf.getChannelData(0);
-  for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+  let buf = noiseBufs.get(dur);
+  if (!buf) {
+    buf = c.createBuffer(1, Math.max(1, Math.floor(c.sampleRate * dur)), c.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1;
+    noiseBufs.set(dur, buf);
+  }
   const src = c.createBufferSource();
   src.buffer = buf;
   return src;
@@ -24,7 +39,7 @@ function noise(c: AudioContext, dur: number) {
 
 export function playWhoosh() {
   const c = ctx;
-  if (!c) return;
+  if (!c || tooSoon("whoosh")) return;
   const t = c.currentTime;
   const src = noise(c, 0.5);
   const f = c.createBiquadFilter();
@@ -41,7 +56,7 @@ export function playWhoosh() {
 
 export function playSplat() {
   const c = ctx;
-  if (!c) return;
+  if (!c || tooSoon("splat")) return;
   const t = c.currentTime;
 
   const src = noise(c, 0.35);

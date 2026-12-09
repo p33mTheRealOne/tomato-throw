@@ -57,3 +57,50 @@ export function makeSplatShape(seed: number, size: number) {
   });
   return { outer, inner, drops, seeds, drips, burst };
 }
+
+/** Draw a finished splat (drips fully grown) onto a canvas; same look as components/Splat.tsx. */
+export function drawSplat(ctx: CanvasRenderingContext2D, seed: number, rot: number, cx: number, cy: number, size: number) {
+  const s = makeSplatShape(seed, 100);
+  const outer = new Path2D(s.outer);
+  const inner = new Path2D(s.inner);
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate((rot * Math.PI) / 180);
+  ctx.scale(size / 200, size / 200);
+  ctx.fillStyle = "#b5130d";
+  for (const d of s.drips) {
+    ctx.beginPath();
+    ctx.roundRect(d.x, 10, d.w, d.len, d.w / 2);
+    ctx.fill();
+  }
+  ctx.save();
+  ctx.globalAlpha = 0.3;
+  ctx.translate(0, 3);
+  ctx.fillStyle = "#000";
+  ctx.fill(outer);
+  ctx.restore();
+  ctx.fillStyle = "#a50f0a";
+  ctx.fill(outer);
+  ctx.fillStyle = "#e0352a";
+  ctx.fill(inner);
+  ctx.save();
+  ctx.globalAlpha = 0.75;
+  ctx.translate(-6, -7);
+  ctx.scale(0.55, 0.55);
+  ctx.fillStyle = "#f26a54";
+  ctx.fill(inner);
+  ctx.restore();
+  ctx.fillStyle = "#c4160f";
+  for (const d of s.drops) {
+    ctx.beginPath();
+    ctx.arc(d.cx, d.cy, d.r, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.fillStyle = "#ffd96b";
+  for (const e of s.seeds) {
+    ctx.beginPath();
+    ctx.ellipse(e.cx, e.cy, 4, 2.4, (e.rot * Math.PI) / 180, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+}

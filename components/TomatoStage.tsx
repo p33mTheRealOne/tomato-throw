@@ -35,8 +35,11 @@ const LIVE = 12;
 function bake(c: HTMLCanvasElement, s: SplatData) {
   const ctx = c.getContext("2d");
   if (!ctx) return;
-  const k = c.width / window.innerWidth;
-  drawSplat(ctx, s.seed, s.rot, s.fx * c.width, s.fy * c.height, s.rel * Math.min(window.innerWidth, window.innerHeight) * k);
+  const k = c.width / c.clientWidth; // canvas px per CSS px, from the real layout box
+  const w = window.innerWidth;
+  const h = window.innerHeight;
+  // same CSS-px math as the live <Splat>, so a baked splat lands exactly where the DOM one was
+  drawSplat(ctx, s.seed, s.rot, s.fx * w * k, s.fy * h * k, s.rel * Math.min(w, h) * k);
 }
 
 function rand(a: number, b: number) {
@@ -118,11 +121,17 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
 
   useEffect(() => {
     const c = canvasRef.current;
-    if (!c || !vp.w) return;
+    if (!c || !vp.w || !c.clientWidth) return;
     const k = Math.min(window.devicePixelRatio || 1, 2);
-    c.width = Math.round(window.innerWidth * k); // also clears the canvas
-    c.height = Math.round(window.innerHeight * k);
-    for (const sp of allRef.current.slice(0, -LIVE)) bake(c, sp);
+    c.width = Math.round(c.clientWidth * k); // also clears the canvas
+    c.height = Math.round(c.clientHeight * k);
+    const redraw = () => {
+      for (const sp of allRef.current.slice(0, -LIVE)) bake(c, sp);
+    };
+    redraw();
+    // the browser may drop a canvas's pixels under GPU memory pressure; every splat is still in allRef
+    c.addEventListener("contextrestored", redraw);
+    return () => c.removeEventListener("contextrestored", redraw);
   }, [vp]);
 
   useEffect(() => {

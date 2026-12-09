@@ -461,7 +461,6 @@ body {
   width: 100%;
   height: 100%;
   animation: splat-pop 0.32s cubic-bezier(0.15, 1.7, 0.35, 1) both;
-  filter: drop-shadow(0 2px 2px rgba(0, 0, 0, 0.35));
 }
 @keyframes splat-pop {
   0%   { scale: 0.15; opacity: 0.4; }

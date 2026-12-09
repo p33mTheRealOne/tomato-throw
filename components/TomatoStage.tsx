@@ -6,6 +6,7 @@ import Tomato from "./Tomato";
 import Splat from "./Splat";
 import ReportButton from "./ReportButton";
 import { renderSplattedImage } from "@/lib/save-image";
+import { drawSplat } from "@/lib/splat-shape";
 import { playSplat, playWhoosh, unlockAudio } from "@/lib/sound";
 
 type Flight = {
@@ -28,7 +29,15 @@ type SplatData = {
 };
 
 const FLIGHT_MS = 650;
-const MAX_SPLATS = 150;
+// only the newest splats stay live DOM (for their pop/drip animation); older ones are baked into one canvas
+const LIVE = 12;
+
+function bake(c: HTMLCanvasElement, s: SplatData) {
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  const k = c.width / window.innerWidth;
+  drawSplat(ctx, s.seed, s.rot, s.fx * c.width, s.fy * c.height, s.rel * Math.min(window.innerWidth, window.innerHeight) * k);
+}
 
 function rand(a: number, b: number) {
   return a + Math.random() * (b - a);
@@ -80,7 +89,9 @@ const FlyingTomato = memo(function FlyingTomato({ f, onLand }: { f: Flight; onLa
 
 export default function TomatoStage({ src, name, id }: { src: string; name?: string; id?: string }) {
   const [flights, setFlights] = useState<Flight[]>([]);
-  const [splats, setSplats] = useState<SplatData[]>([]);
+  const allRef = useRef<SplatData[]>([]); // every splat ever landed (tiny records), for resize + save
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [, setCount] = useState(0);
   const [vp, setVp] = useState({ w: 0, h: 0 });
   const [thrown, setThrown] = useState(0);
   const [muted, setMuted] = useState(false);
@@ -104,6 +115,15 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
       window.removeEventListener("orientationchange", read);
     };
   }, []);
+
+  useEffect(() => {
+    const c = canvasRef.current;
+    if (!c || !vp.w) return;
+    const k = Math.min(window.devicePixelRatio || 1, 2);
+    c.width = Math.round(window.innerWidth * k); // also clears the canvas
+    c.height = Math.round(window.innerHeight * k);
+    for (const sp of allRef.current.slice(0, -LIVE)) bake(c, sp);
+  }, [vp]);
 
   useEffect(() => {
     setCanShare(typeof navigator !== "undefined" && typeof navigator.share === "function");
@@ -147,20 +167,18 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
 
   const onLand = useCallback((f: Flight) => {
     setFlights((fl) => fl.filter((x) => x.id !== f.id));
-    setSplats((sp) => {
-      const next = [
-        ...sp,
-        {
-          id: f.id,
-          fx: f.x1 / window.innerWidth,
-          fy: f.y1 / window.innerHeight,
-          rel: f.splatSize / Math.min(window.innerWidth, window.innerHeight),
-          seed: f.seed,
-          rot: Math.random() * 360,
-        },
-      ];
-      return next.length > MAX_SPLATS ? next.slice(next.length - MAX_SPLATS) : next;
+    const all = allRef.current;
+    all.push({
+      id: f.id,
+      fx: f.x1 / window.innerWidth,
+      fy: f.y1 / window.innerHeight,
+      rel: f.splatSize / Math.min(window.innerWidth, window.innerHeight),
+      seed: f.seed,
+      rot: Math.random() * 360,
     });
+    const out = all[all.length - 1 - LIVE];
+    if (out && canvasRef.current) bake(canvasRef.current, out);
+    setCount(all.length);
     if (!mutedRef.current) playSplat();
 
     // impact shake on the picture
@@ -213,7 +231,7 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
     try {
       const blob = await renderSplattedImage(
         src,
-        splats.map((s) => ({ fx: s.fx, fy: s.fy, rel: s.rel, seed: s.seed, rot: s.rot })),
+        allRef.current.map((s) => ({ fx: s.fx, fy: s.fy, rel: s.rel, seed: s.seed, rot: s.rot })),
         window.innerWidth,
         window.innerHeight,
       );
@@ -263,8 +281,9 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
           onError={() => setImgState("failed")}
         />
         <div className="splat-layer">
+          <canvas ref={canvasRef} className="splat-canvas" />
           {vp.w > 0 &&
-            splats.map((s) => (
+            allRef.current.slice(-LIVE).map((s) => (
               <Splat
                 key={s.id}
                 seed={s.seed}
@@ -311,7 +330,12 @@ export default function TomatoStage({ src, name, id }: { src: string; name?: str
       )}
 
       <div className="hud" onPointerDown={stop}>
-        <button type="button" className="hud-btn" onClick={() => setSplats([])}>
+        <button type="button" className="hud-btn" onClick={() => {
+            allRef.current = [];
+            const c = canvasRef.current;
+            if (c) c.width = c.width;
+            setCount(0);
+          }}>
           Clear
         </button>
         <button type="button" className="hud-btn" aria-pressed={muted} onClick={() => setMuted((m) => !m)}>
